@@ -10,9 +10,16 @@ power-session status    # Optional.
 power-session stop
 ```
 
-The report shows elapsed time, CPU package energy in Wh, and average power in
-watts. When the hardware readings support a wall estimate, it also shows
-estimated wall power and energy in kWh.
+The report shows elapsed time, CPU package energy in Wh, and average and peak
+sampled power in watts. When the hardware readings support a wall estimate, it
+also shows estimated wall power and energy in kWh. Set a rate to include cost.
+
+```sh
+PW_RATE_PER_KWH=1.00 power-session stop
+```
+
+Enter the per-kWh consumption rate from your bill in your own currency,
+including applicable taxes and surcharges. The reported cost uses that currency.
 
 ## Install
 
@@ -35,8 +42,10 @@ and put that directory on your `PATH`. `make uninstall` removes the link.
 
 - **CPU** reports the change in one RAPL package counter. The sampler tracks
   counter wraps by summing deltas between readings. The result covers the whole
-  package during the session, including work from other processes. One package
-  is tracked on multi-socket systems.
+  package during the session, including work from other processes. The sampled
+  peak is the highest interval average among windows at least half the configured
+  sampling interval. The report shows the window length. One package is tracked
+  on multi-socket systems.
 - **GPU** averages sampled power over time. Autodetection prefers AMD GPUs with
   fan sensors, which the driver exposes on discrete cards. It tries
   `power1_average` first, then `power1_input`. Brief spikes may fall between
@@ -50,10 +59,12 @@ and put that directory on your `PATH`. `make uninstall` removes the link.
 
 Elapsed time uses Linux uptime. If a CPU reading fails or a sampling gap is long
 enough to hide a wrap at the tool’s 2,000 W package ceiling, `stop` reports an
-error and clears the session. A suspend can produce such a gap. If a selected GPU
-sensor drops out, the CPU measurement remains available and the GPU and wall
-totals are marked unavailable. `status` shows recent CPU power and the latest
-GPU reading.
+error. A suspend can produce such a gap. For GPU dropouts and stalls, the report
+linearly interpolates spans of up to 15 seconds between valid GPU readings and
+reports the interpolated duration. A longer dropout or a gap without readings on
+both sides leaves the GPU and wall totals unavailable. `status` shows recent CPU
+power and the latest GPU reading. The background sampler runs independently of
+`status` at the configured interval.
 
 ## Configuration
 
@@ -76,7 +87,17 @@ For example, if you know the selected AMD sensor includes CPU power, start with
 Set `PW_STATE_DIR` to the same path for every command if you override it. The
 default is `$XDG_RUNTIME_DIR/power-session`, or `/tmp/power-session-$UID` when
 the runtime directory is unset. Only one session runs per state directory.
-`stop` clears session files and leaves the directory available for the next run.
+
+When a session has a timestamped log, `stop` archives the raw samples and
+session settings before releasing the active session, even if validation fails.
+It prints the saved sample path. Samples contain uptime in centiseconds, CPU
+package energy in microjoules, and GPU power in microwatts. A dash marks an
+unavailable reading.
+
+Set `PW_LOG_DIR` at `stop` to override the archive location. The default is
+`$XDG_STATE_HOME/power-session`, or `~/.local/state/power-session` when
+`XDG_STATE_HOME` is unset. If the archive cannot be written, the active session
+stays available for a retry. Set `PW_RATE_PER_KWH` at `stop` to print cost.
 
 ## Tests
 

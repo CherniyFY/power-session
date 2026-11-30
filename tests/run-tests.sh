@@ -13,7 +13,8 @@ RANGE=$TMP/max_energy_range_uj
 GPUF=$TMP/gpu_uw
 export PW_RAPL=$RAPL PW_RANGE=$RANGE PW_GPU=$GPUF
 export PW_STATE_DIR=$TMP/state PW_SAMPLE_INTERVAL=0.2 PW_GPU_SCOPE=discrete
-unset PW_BOARD_W PW_PSU_EFF
+export PW_LOG_DIR="$TMP/archived sessions"
+unset PW_BOARD_W PW_PSU_EFF PW_RATE_PER_KWH
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
@@ -39,6 +40,17 @@ fixture() {
   printf '3600000000\n' > "$RANGE"
   printf '19000000\n' > "$GPUF"
 }
+
+# Replace the sample history while holding the same lock as the sampler.
+sample_history() (
+  exec 9< "$PW_STATE_DIR"
+  flock -x 9
+  read -r uptime _ < /proc/uptime
+  end=$((10#${uptime%.*} * 100 + 10#${uptime#*.}))
+  while read -r offset cpu gpu; do
+    printf '%d %s %s\n' "$((end + offset))" "$cpu" "$gpu"
+  done > "$PW_STATE_DIR/samples"
+)
 
 # Usage and help.
 expect "unknown command exits 1" 1 "unknown command" "$BIN" bogus
@@ -70,6 +82,12 @@ if [[ ! -e $PW_STATE_DIR/session && ! -e $PW_STATE_DIR/samples ]]; then
 else
   no "session files removed after stop"
 fi
+archive=$(awk '/^samples[[:space:]]/ { print substr($0, 11) }' <<< "$out")
+if [[ -s $archive && -f ${archive%/*}/session && $(stat -c '%a' -- "${archive%/*}") == 700 ]]; then
+  ok "stop archives raw samples and settings privately"
+else
+  no "stop archives raw samples and settings privately" "$out"
+fi
 
 # Install synthetic timestamps while the sampler is excluded by the lock.
 # Ten half-second deltas of 720 J make two 3600 J wraps and exactly 2 Wh.
@@ -94,20 +112,73 @@ expect "reject a gap that could hide wraps" 1 "gap between RAPL samples" "$BIN" 
 expect "a rejected session can be followed by a new one" 0 "session started" "$BIN" start
 expect "sub-second session rejected" 1 "too short" "$BIN" stop
 
-# Missing CPU readings invalidate the result. Missing GPU readings suppress
-# GPU and wall totals while preserving the CPU measurement.
+# Missing CPU readings invalidate the result. Preserve the raw data for diagnosis.
 fixture
 "$BIN" start >/dev/null
 rm -- "$RAPL"
-expect "missing CPU counter fails stop" 1 "missing or invalid RAPL reading" "$BIN" stop
+out=$("$BIN" stop 2>&1); rc=$?
+archive=$(awk '/^samples[[:space:]]/ { print substr($0, 11) }' <<< "$out")
+if [[ $rc -eq 1 && $out == *'missing or invalid RAPL reading'* && -s $archive ]]; then
+  ok "missing CPU counter fails stop and archives samples"
+else
+  no "missing CPU counter fails stop and archives samples" "$out"
+fi
+
+# The missing interior reading lies on a ramp from 10 W to 30 W.
+fixture
+"$BIN" start >/dev/null
+printf '400001000\n' > "$RAPL.new" && mv -- "$RAPL.new" "$RAPL"
+sample_history <<'SAMPLES'
+-400 1000 10000000
+-300 100001000 -
+-200 200001000 30000000
+-100 300001000 31000000
+0 400001000 19000000
+SAMPLES
+out=$(env PW_RATE_PER_KWH=5000 "$BIN" stop 2>&1); rc=$?
+archive=$(awk '/^samples[[:space:]]/ { print substr($0, 11) }' <<< "$out")
+if [[ $rc -eq 0 && $out == *'cpu peak  100.0 W package (1.00 s)'* &&
+      $out == *'avg (interpolated gaps)'* && $out == *'2.00 s interpolated, 0.00 s missing'* &&
+      $out == *'kWh wall'* ]] && grep -q '100001000 -$' "$archive"; then
+  ok "short GPU dropout keeps wall and CPU peak estimates and archives the raw gap"
+else
+  no "short GPU dropout keeps wall and CPU peak estimates and archives the raw gap" "$out"
+fi
+if awk '
+  /^energy/ { kwh = substr($2, 2) }
+  /^est cost/ && $5 == "5000/kWh)" { cost = substr($3, 2) }
+  END { exit !(cost > 0 && cost - kwh * 5000 < 0.01 && kwh * 5000 - cost < 0.01) }
+' <<< "$out"; then
+  ok "cost uses the estimated kWh and the supplied rate"
+else
+  no "cost uses the estimated kWh and the supplied rate" "$out"
+fi
+
+fixture
+printf '65532610987\n' > "$RANGE"
+"$BIN" start >/dev/null
+sample_history <<'SAMPLES'
+-1600 1000 19000000
+0 1000 19000000
+SAMPLES
+expect "long sampling gap leaves wall energy unavailable" 0 "16.00 s missing" "$BIN" stop
 
 fixture
 "$BIN" start >/dev/null
 rm -- "$GPUF"
-sleep 0.4
-printf '19000000\n' > "$GPUF"
-sleep 0.7
-expect "GPU dropout prevents a wall total even after recovery" 0 "missing GPU samples" "$BIN" stop
+sample_history <<'SAMPLES'
+-100 1000 19000000
+0 1000 -
+SAMPLES
+expect "GPU dropout at stop leaves wall energy unavailable" 0 "missing GPU samples" "$BIN" stop
+
+fixture
+"$BIN" start >/dev/null
+expect "reject an invalid rate before stopping" 1 "PW_RATE_PER_KWH must be" env PW_RATE_PER_KWH=-1 "$BIN" stop
+expect "archive failure keeps the session" 1 "cannot save samples" env PW_LOG_DIR="$RAPL" "$BIN" stop
+expect "session is available for retry" 0 "running" "$BIN" status
+sleep 1.1
+expect "retry persists the session after an archive failure" 0 "samples" "$BIN" stop
 
 # Power scope controls which domains are added to the wall model.
 fixture
