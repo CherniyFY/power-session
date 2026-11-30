@@ -1,0 +1,359 @@
+#!/bin/bash
+# power-session — measure the power draw of a session: a game, a build, a
+# benchmark. Everything is one start/stop pair; no daemon, no root.
+#
+# CPU: RAPL package energy counter, sampled to track counter wraps.
+# GPU: amdgpu hwmon power sensor, sampled while the session runs.
+# Wall: estimated from component power and a board allowance, divided by PSU efficiency.
+set -u
+export LC_ALL=C
+umask 077
+
+DEFAULT_RAPL=/sys/class/powercap/intel-rapl:0/energy_uj
+STATE=${PW_STATE_DIR:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/power-session}}
+STATE=${STATE:-/tmp/power-session-$UID}
+STATE=${STATE%/}
+CPU_MAX_W=2000
+
+die() { printf 'power-session: %s\n' "$*" >&2; exit 1; }
+
+# Sensor values are unsigned integers in microjoules or microwatts.
+read_sensor() {
+  local value
+  [[ -r $1 ]] || return 1
+  { IFS= read -r value || [[ -n $value ]]; } 2>/dev/null < "$1" || return 1
+  [[ $value =~ ^[0-9]{1,16}$ ]] || return 1
+  printf '%s\n' "$value"
+}
+
+uptime_cs() {
+  local uptime
+  read -r uptime _ < /proc/uptime || return 1
+  printf '%s\n' "$((10#${uptime%.*} * 100 + 10#${uptime#*.}))"
+}
+
+# amdgpu hides fan controls on APUs. A sensor without fan controls could
+# belong to an APU or a fanless discrete GPU, so leave its scope unknown.
+gpu_scope() {
+  if [[ -z $1 ]]; then
+    echo none
+  elif [[ $2 != auto ]]; then
+    echo "$2"
+  elif [[ -e ${1%/*}/fan1_input ]]; then
+    echo discrete
+  else
+    echo unknown
+  fi
+}
+
+# Prefer discrete amdgpu cards. Among equally classified cards, select the
+# highest-drawing one. Try the instantaneous sensor if average power is absent.
+detect_gpu() {
+  local name path reading priority best='' best_power=-1 best_priority=-1
+  for name in /sys/class/hwmon/hwmon*/name; do
+    [[ -r $name && $(< "$name") == amdgpu ]] || continue
+    for path in "${name%/*}"/power1_{average,input}; do
+      reading=$(read_sensor "$path") || continue
+      priority=0
+      [[ $(gpu_scope "$path" "$1") == discrete ]] && priority=1
+      if (( priority > best_priority || (priority == best_priority && 10#$reading > best_power) )); then
+        best=$path best_power=$((10#$reading)) best_priority=$priority
+      fi
+      break
+    done
+  done
+  printf '%s\n' "$best"
+}
+
+lock_state() {
+  local mode
+  [[ -n $STATE && ! -L $STATE ]] || die "invalid state directory: $STATE"
+  mkdir -p -- "$STATE" || die "cannot create state directory: $STATE"
+  [[ -d $STATE && -O $STATE ]] || die "state directory must be owned by you: $STATE"
+  exec 9< "$STATE" || die "cannot open state directory: $STATE"
+  flock -x 9 || die "cannot lock state directory: $STATE"
+  mode=$(stat -c '%a' -- "$STATE") || die "cannot check state directory: $STATE"
+  if (( (8#$mode & 0022) != 0 )); then
+    # Older versions created their state directory using the caller's umask.
+    [[ -f $STATE/e0 && -O $STATE/e0 && ! -L $STATE/e0 && ! -e $STATE/session ]] ||
+      die "state directory must be writable only by you: $STATE"
+    chmod go-w -- "$STATE" || die "cannot make legacy state directory private: $STATE"
+  fi
+}
+
+sample() {
+  local time cpu gpu=-
+  time=$(uptime_cs) || return 1
+  cpu=$(read_sensor "$RAPL") || cpu=-
+  if [[ -n $GPU ]]; then
+    gpu=$(read_sensor "$GPU") || gpu=-
+  fi
+  printf '%s %s %s\n' "$time" "$cpu" "$gpu"
+}
+
+sampler() {
+  # The parent holds the command lock during startup. Open a separate lock
+  # description and release it while sleeping, so status and stop can run.
+  exec 9<&-
+  exec 9< "$STATE" || return 1
+  while sleep "$INTERVAL"; do
+    flock -x 9 || return 1
+    # The open descriptor pins this session even if a new run replaces it.
+    [[ "$STATE/session" -ef /proc/self/fd/8 ]] || return 0
+    sample >> "$STATE/samples" || return 1
+    flock -u 9 || return 1
+  done
+}
+
+start() {
+  [[ ! -f $STATE/session && ! -f $STATE/e0 ]] ||
+    die "a session is already running — run: power-session stop"
+
+  RAPL=${PW_RAPL:-$DEFAULT_RAPL}
+  local range_path=${PW_RANGE:-${RAPL%/*}/max_energy_range_uj}
+  if [[ $RAPL != */* && -z ${PW_RANGE:-} ]]; then
+    range_path=max_energy_range_uj
+  fi
+  local requested_scope=${PW_GPU_SCOPE:-auto}
+  local first time cpu gpu boot
+  BOARD=${PW_BOARD_W:-30}
+  PSU=${PW_PSU_EFF:-0.90}
+  INTERVAL=${PW_SAMPLE_INTERVAL:-5}
+
+  case "$requested_scope" in
+    auto|discrete|apu) ;;
+    *) die "PW_GPU_SCOPE must be auto, discrete, or apu" ;;
+  esac
+  RAPL=$(realpath -e -- "$RAPL") || die "no RAPL counter at ${PW_RAPL:-$DEFAULT_RAPL}"
+  RANGE=$(read_sensor "$range_path") || die "cannot read RAPL counter range: $range_path"
+  awk -v board="$BOARD" -v psu="$PSU" -v interval="$INTERVAL" -v range="$RANGE" -v cap="$CPU_MAX_W" '
+    BEGIN {
+      decimal = "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"
+      if (board !~ decimal || board < 0) exit 1
+      if (psu !~ decimal || psu <= 0 || psu > 1) exit 2
+      if (interval !~ decimal || interval < 0.05) exit 3
+      if (interval * 2 * cap * 1000000 >= range) exit 4
+    }
+  '
+  case $? in
+    0) ;;
+    1) die "PW_BOARD_W must be a nonnegative number" ;;
+    2) die "PW_PSU_EFF must be greater than 0 and at most 1" ;;
+    3) die "PW_SAMPLE_INTERVAL must be at least 0.05 seconds" ;;
+    4) die "sample interval too long for this RAPL range — lower PW_SAMPLE_INTERVAL" ;;
+    *) die "cannot validate configuration" ;;
+  esac
+
+  GPU=${PW_GPU-$(detect_gpu "$requested_scope")}
+  if [[ -n $GPU ]]; then
+    local selected_gpu=$GPU
+    GPU=$(realpath -e -- "$selected_gpu") || die "no GPU sensor at $selected_gpu"
+  fi
+  SCOPE=$(gpu_scope "$GPU" "$requested_scope")
+  first=$(sample) || die "cannot read elapsed time"
+  read -r time cpu gpu <<< "$first"
+  [[ $cpu != - ]] && (( 10#$cpu < 10#$RANGE )) || die "invalid RAPL reading at $RAPL"
+  [[ -z $GPU || $gpu != - ]] || die "cannot read GPU sensor at $GPU"
+  boot=$(< /proc/sys/kernel/random/boot_id) || die "cannot read boot ID"
+
+  printf '%s\n' "$first" > "$STATE/samples" || die "cannot write initial sample"
+  printf '%s\n' "$boot" "$RAPL" "$RANGE" "$GPU" "$SCOPE" "$INTERVAL" "$BOARD" "$PSU" > "$STATE/session.new" &&
+    mv -fT -- "$STATE/session.new" "$STATE/session" || die "cannot save session configuration"
+  exec 8< "$STATE/session" || die "cannot open session configuration"
+  sampler </dev/null >/dev/null 2>&1 &
+  exec 8<&-
+
+  case "$SCOPE" in
+    none) echo "session started — GPU sensor unavailable" ;;
+    *)
+      awk -v gpu="$gpu" -v scope="$SCOPE" 'BEGIN {
+        label = scope == "apu" ? "apu" : (scope == "discrete" ? "gpu" : "gpu/soc")
+        printf "session started — %s %.1f W\n", label, gpu / 1000000
+      }'
+      ;;
+  esac
+}
+
+load_session() {
+  local -a config
+  [[ -f $STATE/session ]] || die "no session running — run: power-session start"
+  mapfile -t config < "$STATE/session" && [[ ${#config[@]} -eq 8 ]] ||
+    die "cannot read session configuration"
+  [[ ${config[0]} == "$(< /proc/sys/kernel/random/boot_id)" ]] || return 1
+  RAPL=${config[1]} RANGE=${config[2]} GPU=${config[3]} SCOPE=${config[4]}
+  INTERVAL=${config[5]} BOARD=${config[6]} PSU=${config[7]}
+}
+
+# Sum each pair of RAPL readings so a long session can span multiple wraps.
+# Integrate GPU power over elapsed time, including the short final interval.
+report() {
+  awk -v mode="$1" -v range="$RANGE" -v scope="$SCOPE" -v interval="$INTERVAL" \
+    -v board="$BOARD" -v psu="$PSU" -v cap="$CPU_MAX_W" '
+    function duration(cs) {
+      return sprintf("%dh %02dm %02ds", cs / 360000, cs / 6000 % 60, cs / 100 % 60)
+    }
+    function wall(cpu, gpu) {
+      if (scope == "none") return (cpu + board) / psu
+      if (scope == "apu") return (gpu + board) / psu
+      return (cpu + gpu + board) / psu
+    }
+    function wall_source() {
+      if (scope == "none") return "CPU + board, GPU omitted"
+      if (scope == "apu") return "APU + board"
+      return "CPU + GPU + board"
+    }
+    function error(message) {
+      print "power-session: " message > "/dev/stderr"
+      exit 1
+    }
+    {
+      if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $2 >= range) bad_cpu = 1
+      if ($3 !~ /^[0-9]+$/) bad_gpu = 1
+      if (NR == 1) first = $1
+      else {
+        gap = $1 - previous_time
+        if (gap < 0 || (gap + 2) * 10000 * cap >= range) bad_gap = 1
+        delta = $2 - previous_cpu
+        if (delta < 0) delta += range
+        if (delta > (gap + 2) * 10000 * cap) bad_delta = 1
+        energy += delta
+        gpu_area += gap * (previous_gpu + $3) / 2
+        if (gap > (3 * interval + 1) * 100) bad_gpu = 1
+        if (gap > 0) current = delta / gap / 10000
+      }
+      previous_time = $1
+      previous_cpu = $2
+      previous_gpu = $3
+    }
+    END {
+      if (NR < 2 || bad_cpu) error("missing or invalid RAPL reading")
+      if (bad_gap) error("gap between RAPL samples is too long to count wraps reliably")
+      if (bad_delta) error("RAPL counter reset or changed faster than expected")
+      elapsed = previous_time - first
+      label = scope == "apu" ? "apu" : (scope == "unknown" ? "gpu/soc" : "gpu")
+      if (mode == "status") {
+        printf "running   %s\n", duration(elapsed)
+        if (elapsed > 0) printf "cpu       %.1f W recent\n", current
+        else print "cpu       unavailable (waiting for elapsed time)"
+        if (previous_gpu == "-") print label "       unavailable"
+        else printf "%-10s%.1f W now\n", label, previous_gpu / 1000000
+        if (elapsed > 0 && scope != "unknown" && (previous_gpu != "-" || scope == "none"))
+          printf "est wall  ~%.0f W (%s)\n", wall(current, previous_gpu / 1000000), wall_source()
+        else print "est wall  unavailable"
+        exit
+      }
+
+      if (elapsed < 100) error("session too short — need at least 1 s")
+      cpu = energy / elapsed / 10000
+      gpu = gpu_area / elapsed / 1000000
+      printf "duration  %s\n", duration(elapsed)
+      printf "cpu       %.1f W avg, %.3f Wh package\n", cpu, energy / 3600000000
+      if (bad_gpu) printf "%-10sunavailable\n", label
+      else printf "%-10s%.1f W avg\n", label, gpu
+      if (scope == "unknown") {
+        print "est wall  unavailable (set PW_GPU_SCOPE at start)"
+      } else if (bad_gpu && scope != "none") {
+        print "est wall  unavailable (missing GPU samples)"
+      } else {
+        watts = wall(cpu, gpu)
+        printf "est wall  ~%.0f W (%s, %.1f W board, PSU %.2f)\n",
+          watts, wall_source(), board, psu
+        printf "energy    ~%.6f kWh wall\n", watts * elapsed / 360000000
+      }
+    }
+  '
+}
+
+stop_legacy() {
+  local pid program start end first last gpu result=0
+  local -a command=()
+  pid=$(read_sensor "$STATE/pid") || pid=''
+  if [[ -n $pid && -O /proc/$pid ]] &&
+    mapfile -d '' -t command 2>/dev/null < "/proc/$pid/cmdline" &&
+    [[ ${command[0]:-} == bash || ${command[0]:-} == */bash ]] &&
+    [[ ${command[2]:-} == start ]]; then
+    program=${command[1]:-}
+    [[ $program == /* ]] || program=/proc/$pid/cwd/$program
+    [[ $program -ef $0 ]] && kill "$pid" 2>/dev/null
+  fi
+
+  # Old sessions have two CPU readings and untimestamped GPU samples. Report
+  # short CPU sessions and apply the same gap limit before trusting the delta.
+  RAPL=${PW_RAPL:-$DEFAULT_RAPL}
+  RANGE=$(read_sensor "$STATE/range") || RANGE=0
+  BOARD=30 PSU=0.90 INTERVAL=5 SCOPE=none
+  start=$(read_sensor "$STATE/t0") || start=0
+  end=$(date +%s)
+  first=$(read_sensor "$STATE/e0") || first=-
+  last=$(read_sensor "$RAPL") || last=-
+  gpu=$(awk '/^[0-9]+$/ { sum += $1; n++ } END { if (n) printf "%.0f", sum / n; else print "-" }' "$STATE/gpu")
+  if [[ -n $gpu && $gpu != - ]]; then
+    SCOPE=unknown
+    INTERVAL=$(( end - start ))
+  fi
+  printf 'power-session: finishing a legacy session with start and stop readings\n' >&2
+  printf '%s %s %s\n' "$((start * 100))" "$first" "$gpu" "$((end * 100))" "$last" "$gpu" |
+    report stop || result=$?
+  rm -f -- "$STATE/e0" "$STATE/t0" "$STATE/range" "$STATE/gpu" "$STATE/pid" ||
+    die "cannot remove legacy session files"
+  return "$result"
+}
+
+stop() {
+  local result=0
+  if [[ ! -f $STATE/session && -f $STATE/e0 ]]; then
+    stop_legacy
+    return $?
+  fi
+  if ! load_session; then
+    clear_session
+    die "session belongs to a previous boot"
+  fi
+  sample >> "$STATE/samples" || die "cannot record final sample — retry stop"
+  report stop < "$STATE/samples" || result=$?
+  clear_session
+  return "$result"
+}
+
+clear_session() {
+  rm -f -- "$STATE/session" "$STATE/samples" || die "cannot remove session files"
+}
+
+status() {
+  if [[ ! -f $STATE/session && -f $STATE/e0 ]]; then
+    echo "legacy session running — run: power-session stop"
+    return 0
+  fi
+  load_session || die "session belongs to a previous boot — run: power-session stop"
+  report status < <(cat -- "$STATE/samples"; sample)
+}
+
+case "${1:-}" in
+  start|stop|status)
+    if [[ -z ${PW_STATE_DIR:-} && -z ${XDG_RUNTIME_DIR:-} && -O /tmp/power-session && -f /tmp/power-session/e0 ]]; then
+      STATE=/tmp/power-session
+    fi
+    lock_state
+    "$1"
+    ;;
+  ""|-h|--help|help)
+    cat <<'HELP'
+usage: power-session start | stop | status
+
+  start   begin sampling package energy and GPU power
+  stop    end the session and report energy, average power, and estimated wall draw
+  status  show elapsed time and recent power without ending the session
+
+configuration (environment, set at start):
+  PW_RAPL             path to the package energy_uj counter
+  PW_RANGE            path to the counter range; defaults to max_energy_range_uj beside PW_RAPL
+  PW_GPU              GPU sensor path; unset for autodetect, empty to disable
+  PW_GPU_SCOPE        auto, discrete, or apu (default: auto)
+  PW_BOARD_W          allowance for board, RAM, drives, and fans in watts (default: 30)
+  PW_PSU_EFF          PSU efficiency between 0 and 1 (default: 0.90)
+  PW_SAMPLE_INTERVAL  seconds between samples (default: 5)
+  PW_STATE_DIR        private state directory used by all three commands
+HELP
+    ;;
+  *) die "unknown command: $1 (try: power-session help)" ;;
+esac
